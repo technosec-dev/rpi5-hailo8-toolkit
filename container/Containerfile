@@ -1,0 +1,75 @@
+# Object detection on the Hailo-8 with YOLOX, for the Raspberry Pi 5.
+#
+# HailoRT is built from source because its userspace must match the hailo_pci
+# driver in the host image exactly (4.24.0), and no arm64 package of that
+# release is published without a login.
+#
+#   podman build --platform linux/arm64 -t rpi5-hailo-yolox:4.24.0 container/
+
+ARG DEBIAN_IMAGE=docker.io/library/debian:trixie-slim
+
+FROM ${DEBIAN_IMAGE} AS build
+
+# v4.24.0
+ARG HAILORT_COMMIT=63adffec12da88f1e7cfdc07f2e07681671e83e8
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+        build-essential cmake git ca-certificates python3-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+RUN git init -q . \
+ && git fetch -q --depth 1 https://github.com/hailo-ai/hailort.git "${HAILORT_COMMIT}" \
+ && git checkout -q FETCH_HEAD
+
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/hailort \
+ && cmake --build build -j"$(nproc)" \
+ && cmake --install build
+
+WORKDIR /src/hailort/libhailort/bindings/python/src
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_PREFIX_PATH=/opt/hailort \
+        -DPYBIND11_PYTHON_VERSION="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')" \
+ && cmake --build build -j"$(nproc)" \
+ && mkdir -p /opt/hailort/python \
+ && cp -r ../platform/hailo_platform /opt/hailort/python/ \
+ && cp build/_pyhailort*.so /opt/hailort/python/hailo_platform/pyhailort/ \
+ && cp /src/hailort/LICENSE /opt/hailort/LICENSE
+
+# Hailo Model Zoo v2.19.0, the release paired with HailoRT 4.24.0.
+ARG HEF_URL=https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v2.19.0/hailo8/yolox_s_leaky.hef
+ARG HEF_SHA256=f51c6c2c6cd1bd73b9171858809177b39230ef98e6ff2de7306d313b013cf9be
+RUN mkdir -p /opt/models \
+ && python3 -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
+        "${HEF_URL}" /opt/models/yolox_s_leaky.hef \
+ && echo "${HEF_SHA256}  /opt/models/yolox_s_leaky.hef" | sha256sum -c -
+
+FROM ${DEBIAN_IMAGE}
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+        python3 python3-numpy python3-opencv \
+        python3-netaddr python3-netifaces python3-argcomplete \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /opt/hailort /opt/hailort
+RUN echo /opt/hailort/lib > /etc/ld.so.conf.d/hailort.conf && ldconfig
+
+ENV PYTHONPATH=/opt/hailort/python \
+    PATH=/opt/hailort/bin:$PATH
+
+COPY --from=build /opt/models /opt/models
+COPY detect.py /opt/app/detect.py
+
+ARG REVISION=""
+LABEL org.opencontainers.image.title="rpi5-hailo-yolox" \
+      org.opencontainers.image.description="YOLOX-S object detection on the Hailo-8 of a Raspberry Pi 5, served as an MJPEG stream" \
+      org.opencontainers.image.version="4.24.0" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.source="https://github.com/technosec-dev/rpi5-hailo8-toolkit" \
+      org.opencontainers.image.licenses="MIT AND Apache-2.0" \
+      org.opencontainers.image.vendor="TechnoSec"
+
+EXPOSE 8080
+ENTRYPOINT ["python3", "/opt/app/detect.py"]
